@@ -22,6 +22,7 @@
 		"browse",
 		"inlinks"
 	],
+	"buildConcurrency": null,
 	"doModernMode": true,
 	"doHoneypot": false,
 	"doHoneypotBlock": false,
