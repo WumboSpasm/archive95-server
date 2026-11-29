@@ -133,6 +133,11 @@ function proxyHandler(socket) {
 
 					socket.end();
 				});
+				response.on('error', () => {
+					// Handle invalid responses
+					socket.write('HTTP/1.0 502 Bad Gateway\r\n\r\n');
+					socket.end();
+				});
 			});
 		}
 		else {
