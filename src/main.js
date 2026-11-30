@@ -111,6 +111,12 @@ function proxyHandler(socket) {
 			proxyHeaders['X-Forwarded-For'] = socket.address().address.replace(/^::ffff:/, '');
 			proxyHeaders['X-Proxy-Identifier'] = proxyIdentifier;
 
+			// Return 502 Bad Gateway error if the server's response is invalid
+			const badGatewayError = () => {
+				socket.write('HTTP/1.0 502 Bad Gateway\r\n\r\n');
+				socket.end();
+			};
+
 			// Perform request to the HTTP server
 			http.get({ port: config.httpPort, path: path, headers: proxyHeaders }, response => {
 				const chunks = [];
@@ -133,12 +139,8 @@ function proxyHandler(socket) {
 
 					socket.end();
 				});
-				response.on('error', () => {
-					// Handle invalid responses
-					socket.write('HTTP/1.0 502 Bad Gateway\r\n\r\n');
-					socket.end();
-				});
-			});
+				response.on('error', badGatewayError);
+			}).on('error', badGatewayError);
 		}
 		else {
 			// Handle malformed request headers
