@@ -178,10 +178,9 @@ async function serverHandler(request, info) {
 	const requestPath = requestUrl.pathname.replace(/^\/+/, '');
 
 	// Initialize response headers
-	const headers = new Headers({
-		'Content-Type': 'text/html' + (!ancientMode ? ';charset=UTF-8' : ''),
-		'Cache-Control': 'max-age=14400',
-	});
+	const headers = new Headers({ 'Content-Type': 'text/html' + (!ancientMode ? ';charset=UTF-8' : '') });
+	if (!isProxied)
+		headers.set('Cache-Control', 'max-age=14400');
 
 	// Serve homepage/search results
 	if (requestPath == '')
@@ -664,12 +663,12 @@ async function serverHandler(request, info) {
 			if (archiveInfo === null)
 				throw new NotFoundError(modernMode);
 
-			// TODO: Find out if 302 Found responses can be formatted in a way that doesn't cause ancient browsers to hang
 			const randomUrl = `/${buildRoute('view', archiveInfo.source, archiveInfo.offset, flagIds)}/${archiveInfo.url}`;
-			if (modernMode)
+			if (!isProxied) {
 				headers.set('Location', requestUrl.origin + randomUrl);
-			headers.set('Cache-Control', 'no-store');
-			return new Response(buildHtml(templates.compat.redirect.main, { 'URL': randomUrl }), { status: modernMode ? 302 : 200, headers: headers });
+				headers.set('Cache-Control', 'no-store');
+			}
+			return new Response(buildHtml(templates.compat.redirect.main, { 'URL': randomUrl }), { status: !isProxied ? 302 : 200, headers: headers });
 		}
 		case 'api': {
 			headers.set('Content-Type', 'application/json;charset=UTF-8');
