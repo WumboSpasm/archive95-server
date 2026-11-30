@@ -1,7 +1,6 @@
 import * as Comlink from 'comlink';
 import { contentType } from '@std/media-types';
 import { delay } from '@std/async/delay';
-import http from 'node:http';
 import net from 'node:net';
 import { parseArgs } from '@std/cli/parse-args';
 import * as pathUtils from '@std/path';
@@ -32,8 +31,9 @@ const features = JSON.parse(Deno.readTextFileSync(pathUtils.join(config.buildPat
 
 const staticFileInfo = cacheStaticFileInfo();
 
-let httpServer, httpsServer, proxyServer;
+let server, proxy;
 let searchDatabase, randomDatabase;
+const isHttps = config.httpsCert && config.httpsKey;
 const proxyIdentifier = crypto.randomUUID();
 
 if (features.includes('database')) {
@@ -62,32 +62,24 @@ else
 
 // Begin listening for connections
 function startServer() {
-	// Start HTTP server
-	httpServer = Deno.serve({
-		port: config.httpPort,
-		onListen: () => serverListen(config.httpPort),
+	// Start server
+	server = Deno.serve({
+		port: config.serverPort,
+		cert: isHttps ? Deno.readTextFileSync(config.httpsCert) : undefined,
+		key: isHttps ? Deno.readTextFileSync(config.httpsKey) : undefined,
+		onListen: () => serverListen(config.serverPort, 'server'),
 		onError: serverError,
 	}, serverHandler);
 
-	// Start HTTPS server
-	if (config.httpsPort && config.httpsCert && config.httpsKey)
-		httpsServer = Deno.serve({
-			port: config.httpsPort,
-			cert: Deno.readTextFileSync(config.httpsCert),
-			key: Deno.readTextFileSync(config.httpsKey),
-			onListen: () => serverListen(config.httpsPort),
-			onError: serverError,
-		}, serverHandler);
-
-	// Start HTTP proxy server if enabled
+	// Start proxy if enabled
 	if (config.proxyPort) {
-		proxyServer = net.createServer(proxyHandler);
-		proxyServer.listen(config.proxyPort);
-		proxyServer.on('listening', () => serverListen(config.proxyPort, 'proxy'));
+		proxy = net.createServer(proxyHandler);
+		proxy.listen(config.proxyPort);
+		proxy.on('listening', () => serverListen(config.proxyPort, 'proxy'));
 	}
 }
 
-// Hand off requests to the HTTP server and transform the response to work with archaic (1994 and earlier) browsers
+// Hand off requests to the server and transform the response to work with archaic (1994 and earlier) browsers
 function proxyHandler(socket) {
 	socket.on('data', data => {
 		const headerStr = data.toString();
@@ -117,33 +109,29 @@ function proxyHandler(socket) {
 				socket.end();
 			};
 
-			// Perform request to the HTTP server
-			http.get({ port: config.httpPort, path: path, headers: proxyHeaders }, response => {
-				const chunks = [];
-				response.on('data', data => { chunks.push(data); });
-				response.on('end', () => {
+			// Perform request to the server
+			fetch((isHttps ? 'https' : 'http') + '://localhost:' + config.serverPort + path, { headers: proxyHeaders }).then(response => {
+				response.arrayBuffer().then(responseBuffer => {
 					// If an HTTP version is defined in the request header, return an HTTP/1.0 formatted response
 					// Otherwise, return just the content without any headers as per HTTP/0.9 conventions
-					const responseContent = Buffer.concat(chunks);
+					const responseContent = Buffer.from(responseBuffer);
 					if (version) {
 						const responseHeaders = Buffer.from([
-							'HTTP/1.0 ' + response.statusCode + ' ' + response.statusMessage,
-							'Date: ' + response.headers['date'],
-							'Content-Type: ' + response.headers['content-type'],
+							'HTTP/1.0 ' + response.status + ' ' + response.statusText,
+							'Date: ' + response.headers.get('Date'),
+							'Content-Type: ' + response.headers.get('Content-Type'),
 							'Content-Length: ' + responseContent.length,
 						].join('\r\n') + '\r\n\r\n');
 						socket.write(Buffer.concat([responseHeaders, responseContent]));
 					}
 					else
 						socket.write(responseContent);
-
 					socket.end();
-				});
-				response.on('error', badGatewayError);
-			}).on('error', badGatewayError);
+				}, badGatewayError);
+			}, badGatewayError);
 		}
 		else {
-			// Handle malformed request headers
+			// Return 400 Bad Request error if the request headers are malformed
 			socket.write('HTTP/1.0 400 Bad Request\r\n\r\n');
 			socket.end();
 		}
@@ -154,14 +142,12 @@ function proxyHandler(socket) {
 
 // Handle incoming requests
 async function serverHandler(request, info) {
-	const isHttp = request.url.startsWith('http://');
-	const isProxied = config.proxyPort && isHttp && request.headers.get('X-Proxy-Identifier') == proxyIdentifier;
+	const isProxied = config.proxyPort && request.headers.get('X-Proxy-Identifier') == proxyIdentifier;
 	const ipAddress = isProxied ? request.headers.get('X-Forwarded-For') : info.remoteAddr.hostname;
 	const userAgent = request.headers.get('User-Agent') ?? '';
 
 	// Check if IP or user agent needs to be blocked
-	const blockRequest = config.proxyPort && config.forceProxy && isHttp && !isProxied
-		|| blocklist.ipAddresses.some(ipAddressSegment => ipAddress.startsWith(ipAddressSegment))
+	const blockRequest = blocklist.ipAddresses.some(ipAddressSegment => ipAddress.startsWith(ipAddressSegment))
 		|| blocklist.userAgents.some(userAgentSegment => userAgent.includes(userAgentSegment))
 		|| config.doHoneypotBlock && honeypot[ipAddress];
 
@@ -1094,8 +1080,8 @@ async function serverHandler(request, info) {
 }
 
 // Log when the server begins listening on a port
-function serverListen(port, label = null) {
-	utils.logMessage(`listening on http${port == config.httpsPort ? 's' : ''}://localhost:${port}/${label !== null ? ` (${label})` : ''}`);
+function serverListen(port, label) {
+	utils.logMessage(`${label} listening on ${isHttps && label == 'server' ? 'https' : 'http'}://localhost:${port}/`);
 }
 
 // Build the error page
@@ -1139,12 +1125,10 @@ async function serverShutdown() {
 	utils.logMessage('shutting down...');
 	const serverPromises = [];
 	const databasePromises = [];
-	if (httpServer)
-		serverPromises.push(httpServer.shutdown());
-	if (httpsServer)
-		serverPromises.push(httpsServer.shutdown());
-	if (proxyServer)
-		serverPromises.push(new Promise(resolve => proxyServer.close(resolve)));
+	if (server)
+		serverPromises.push(server.shutdown());
+	if (proxy)
+		serverPromises.push(new Promise(resolve => proxy.close(resolve)));
 	if (features.includes('database'))
 		databasePromises.push(searchDatabase.close(), randomDatabase.close());
 
