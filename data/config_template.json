@@ -1,10 +1,8 @@
 {
-	"httpPort": 8987,
-	"httpsPort": 8988,
+	"serverPort": 8987,
+	"proxyPort": 8986,
 	"httpsCert": null,
 	"httpsKey": null,
-	"proxyPort": null,
-	"forceProxy": false,
 	"accessHosts": [],
 	"inputPath": "data/input",
 	"buildPath": "data/build",
