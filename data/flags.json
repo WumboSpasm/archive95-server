@@ -16,7 +16,7 @@
 	{
 		"id": "w",
 		"description": "Point unarchived URLs to Wayback Machine",
-		"invert": true,
+		"invert": false,
 		"hidden": false,
 		"modern": false
 	},

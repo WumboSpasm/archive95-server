@@ -214,7 +214,7 @@ async function serverHandler(request, info) {
 		case 'view': {
 			const [archiveInfoSet, archiveDirs, archiveInfoIndex, isOrphan] = getArchiveInfo(urlStr, sourceId, offset);
 			if (archiveInfoSet === undefined)
-				throw new UnarchivedError(urlStr, modernMode);
+				throw new UnarchivedError(urlStr, sourceId, flagIds, modernMode);
 			const archiveInfo = archiveInfoSet[archiveInfoIndex];
 			const archiveDir = archiveDirs[archiveInfoIndex];
 
@@ -1094,7 +1094,10 @@ function serverError(error) {
 	if (error.options instanceof Array) {
 		if (features.includes('database'))
 			error.options.push('<li><a href="/random">Go to a random page</a></li>');
-		links = buildHtml(templates.compat.error.links, { 'OPTIONS': error.options.join('\n') });
+		links = buildHtml(templates.compat.error.links, {
+			'MESSAGE': error.optionsMessage,
+			'OPTIONS': error.options.join('\n'),
+		});
 	}
 
 	const errorContent = buildHtml(templates.compat.error.main, {
@@ -1497,13 +1500,13 @@ function getLinkSlices(linkInjectList, archiveInfo, flagIds, origin) {
 			// If the link is accompanied by a source, point it within the archive
 			sliceValue = `/${buildRoute('view', injectLinkEntry.source, injectLinkEntry.offset, injectFlagIds)}/${injectUrl}`;
 		else if (/^https?:/i.test(injectUrl)) {
-			if (injectLinkEntry.isAsset || flagIds.includes('w'))
-				// Do the same as above if the 'w' flag is supplied or if the link itself specifies it
-				// It's fine if the link goes nowhere - it's better than potentially loading off-site resources
-				sliceValue = `/${buildRoute('view', archiveInfo.source, null, injectFlagIds)}/${injectUrl}`;
-			else
-				// Otherwise, point the link to the Wayback Machine
+			if (flagIds.includes('w') && !injectLinkEntry.isAsset)
+				// If the 'w' flag is specified and the link is an in-page asset, point it to the Wayback Machine
 				sliceValue = buildWaybackLink(injectUrl, archiveInfo);
+			else
+				// Otherwise, point it within the archive even though we know it will lead to an error page
+				// Because it's better than potentially loading off-site resources
+				sliceValue = `/${buildRoute('view', null, null, injectFlagIds)}/${injectUrl}`;
 		}
 		else if (!/^[a-z]+:/i.test(injectUrl))
 			// If the link has no source and is not a full URL, point it within the archive even though it's guaranteed not to be a valid link
@@ -2075,7 +2078,7 @@ function getPercentString(part, whole, wholeName) {
 
 // Generic class for server errors
 class ArchiveError extends Error {
-	constructor(status, statusText, message, modernMode = false, options = null) {
+	constructor(status, statusText, message, modernMode = false, options = null, optionsMessage = 'Here are some things you can do:') {
 		super(message);
 		this.name = 'ArchiveError';
 
@@ -2083,6 +2086,7 @@ class ArchiveError extends Error {
 		this.statusText = statusText;
 		this.modernMode = modernMode;
 		this.options = options;
+		this.optionsMessage = optionsMessage;
 	}
 }
 
@@ -2137,26 +2141,27 @@ class NotFoundError extends ArchiveError {
 
 // 404 Not Found (unarchived URL)
 class UnarchivedError extends ArchiveError {
-	constructor(url, modernMode = false) {
+	constructor(url, sourceId, flagIds, modernMode = false) {
 		const urlSegments = utils.splitUrl(url);
 		if (urlSegments.length > 1 && (urlSegments[urlSegments.length - 1].includes('?') || urlSegments[urlSegments.length - 1].includes('.')))
 			urlSegments.pop();
 		const urlDir = urlSegments.join('/');
 
 		const options = [];
-		if (features.includes('browse') && getBrowseInfo(urlDir) !== null)
-			options.push(`<li><a href="/browse/${encodeURI(urlDir)}">Browse files in this directory</a></li>`);
-		if (features.includes('inlinks') && getInlinksInfo(url)[0].length > 0)
-			options.push(`<li><a href="/inlinks/${url}">See which pages link here</a></li>`);
 		if (/^(?:https?:\/*)?[^/]+\.[^/]+/i.test(url))
 			options.push(`<li><a href="http://web.archive.org/web/0/${url}">Go to the Wayback Machine</a></li>`);
+		if (features.includes('browse') && getBrowseInfo(urlDir) !== null)
+			options.push(`<li><a href="/${buildRoute('browse', null, null, flagIds)}/${encodeURI(urlDir)}">Browse files in this directory</a></li>`);
+		if (features.includes('inlinks') && getInlinksInfo(url)[0].length > 0)
+			options.push(`<li><a href="/${buildRoute('inlinks', sourceId, null, flagIds)}/${url}">See which pages link here</a></li>`);
 
 		super(
 			404,
 			'Unarchived URL',
-			`The URL <b>${utils.sanitizeInject(utils.safeDecode(url))}</b> does not exist in the archive.`,
+			`The URL <b>${utils.sanitizeInject(utils.safeDecode(url))}</b> does not exist in the archive. This could change in the future.`,
 			modernMode,
 			options,
+			'If you are in possession of a vintage copy, please <a href="/about#contributing">reach out</a>. Otherwise, here are some things you can do:',
 		);
 	}
 }
