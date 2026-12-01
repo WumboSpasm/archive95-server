@@ -47,6 +47,7 @@ A template configuration file containing the default values of each option can b
 - `logToConsole` - Controls if log entries should appear in the console
 - `logBlockedRequests` - Controls if blocked requests should be logged
 - `buildFeatures` - An array of strings denoting which features should be made available via the build process; see [Feature Options](#feature-options) for a full list of features
+- `buildConcurrency` - The maximum amount of files to prepare (type detection, text conversion, media conversion) at once during the build process; defaults to the amount of logical CPU cores if `null`
 - `doModernMode` - Controls if modern browsers should be served an enhanced HTML5 frontend
 - `doHoneypot` - Controls if the options page should contain hidden honeypot links which will permanently log IP addresses to the file path specified by `honeypotFile`
 - `doHoneypotBlock` - Controls if requests from IP addresses caught in the honeypot should be blocked

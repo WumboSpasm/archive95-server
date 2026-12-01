@@ -31,12 +31,16 @@ const typeIndex = !args['clean'] && utils.getPathInfo(typeIndexPath)?.isFile ? J
 // Get paths of temporary build directory
 const tempBuildPath = pathUtils.join(config.buildPath, '.temp');
 
-// Get paths of conversion helper files
-const convertInputPath = pathUtils.join(tempBuildPath, '.convin');
-const convertOutputPath = pathUtils.join(tempBuildPath, '.convout');
+// Get unique paths of helper files (conversion input/output, MIME type detection)
+// These need to be unique because several files are prepared concurrently
+let helperFileCount = 0;
+const getHelperPath = name => pathUtils.join(tempBuildPath, `.${name}${helperFileCount++}`);
 
-// Get path of MIME type helper file
-const mimeFilePath = pathUtils.join(tempBuildPath, '.mimefile');
+// Amount of files to prepare concurrently (defaults to the amount of logical CPU cores)
+const buildConcurrency = Math.max(1, config.buildConcurrency || navigator.hardwareConcurrency || 1);
+
+// Cache of MIME types derived purely from file extensions
+const extTypeCache = new Map();
 
 // Often reused regular expressions
 const linkExp = /((?:href|src|action|background|code|codebase|rectangle|http-equiv\s*=\s*["']?refresh["']?[^>]+content)\s*=\s*)((["'])(?:(?!\3|>).)+\3|[^>\s]+)/gis;
@@ -82,6 +86,9 @@ let database, insertStatement;
 		utils.logMessage('creating new database...');
 		database = new Database(pathUtils.join(tempBuildPath, 'archive95.sqlite'), { create: true });
 		database.exec('PRAGMA journal_mode = WAL');
+		// The database lives in the temp build directory and is discarded if the build is interrupted,
+		// so there is no need to fsync after every one of the ~285k autocommitted inserts
+		database.exec('PRAGMA synchronous = OFF');
 		database.exec('PRAGMA shrink_memory');
 		database.exec(`CREATE VIRTUAL TABLE search USING FTS5 (source UNINDEXED, url UNINDEXED, offset UNINDEXED, decodedUrl, title, content, format UNINDEXED, orphan UNINDEXED, error UNINDEXED, broken UNINDEXED)`);
 		database.exec("INSERT INTO search (search, rank) VALUES ('rank', 'bm25(0, 0, 0, 1, 1000, 1000, 0, 0, 0, 0)')");
@@ -97,7 +104,10 @@ let database, insertStatement;
 	// One step for each screenshot
 	total += Object.values(screenshotIndex).map(entries => entries.length).reduce((sum, n) => sum + n, 0);
 
-	// Build the URL file tree
+	// Gather archive info for every URL and orphan up front, in the same order they will be built, so that the
+	// expensive per-file work (type detection, text conversion, media conversion) can be performed concurrently
+	// ahead of the strictly ordered build steps (link resolution, inlinks, directory browser, database)
+	const urlJobs = [];
 	for (const normalizedUrl in urlIndex) {
 		// Gather archive info
 		const archives = [];
@@ -126,31 +136,11 @@ let database, insertStatement;
 		}
 
 		// Don't proceed if there are no valid archives for the current URL
-		if (archives.length == 0)
-			continue;
-
-		// Create the containing directory for the current URL
-		const urlDir = utils.getArchiveRootDir(normalizedUrl, 'urls', tempBuildPath);
-		Deno.mkdirSync(urlDir, { recursive: true });
-
-		// Create subdirectories for each archive of the current URL with file data and important information
-		for (let i = 0; i < archives.length; i++) {
-			const archive = archives[i];
-			utils.logMessage(`[${++current}/${total}] building ${archive.source} archive for ${normalizedUrl}...`);
-
-			// Create the files
-			const targetDir = pathUtils.join(urlDir, i.toString().padStart(2, '0') + '_' + archive.source);
-			await buildArchive(archive, targetDir);
-			if (archive.files.length == 0)
-				continue;
-		}
-
-		// Save archive info to a file
-		const archivesPath = pathUtils.join(urlDir, 'archives.json');
-		Deno.writeTextFileSync(archivesPath, JSON.stringify(archives, null, '\t'));
+		if (archives.length > 0)
+			urlJobs.push({ normalizedUrl, archives });
 	}
 
-	// Build the orphan file tree
+	const orphanJobs = [];
 	for (const sourceId in pathIndex) {
 		for (const normalizedPath in pathIndex[sourceId]) {
 			const pathEntry = pathIndex[sourceId][normalizedPath];
@@ -176,18 +166,53 @@ let database, insertStatement;
 				indexEntry: pathEntry,
 			};
 			pathEntry.archive = archive;
-			utils.logMessage(`[${++current}/${total}] building ${archive.source} archive for ${normalizedPath}...`);
+			orphanJobs.push({ normalizedPath, archive });
+		}
+	}
+
+	// Start preparing archive files ahead of time, in build order
+	const preparedFiles = createPrefetcher(
+		[...urlJobs.flatMap(job => job.archives), ...orphanJobs.map(job => job.archive)],
+		prepareFile,
+		buildConcurrency,
+	);
+
+	// Build the URL file tree
+	for (const { normalizedUrl, archives } of urlJobs) {
+		// Create the containing directory for the current URL
+		const urlDir = utils.getArchiveRootDir(normalizedUrl, 'urls', tempBuildPath);
+		Deno.mkdirSync(urlDir, { recursive: true });
+
+		// Create subdirectories for each archive of the current URL with file data and important information
+		for (let i = 0; i < archives.length; i++) {
+			const archive = archives[i];
+			utils.logMessage(`[${++current}/${total}] building ${archive.source} archive for ${normalizedUrl}...`);
 
 			// Create the files
-			const targetDir = utils.getArchiveRootDir(pathUtils.join(archive.source, normalizedPath), 'orphans', tempBuildPath);
-			await buildArchive(archive, targetDir);
+			const targetDir = pathUtils.join(urlDir, i.toString().padStart(2, '0') + '_' + archive.source);
+			await buildArchive(archive, targetDir, await preparedFiles.next());
 			if (archive.files.length == 0)
 				continue;
-
-			// Save archive info to a file
-			const archivePath = pathUtils.join(targetDir, 'archive.json');
-			Deno.writeTextFileSync(archivePath, JSON.stringify(archive, null, '\t'));
 		}
+
+		// Save archive info to a file
+		const archivesPath = pathUtils.join(urlDir, 'archives.json');
+		Deno.writeTextFileSync(archivesPath, JSON.stringify(archives, null, '\t'));
+	}
+
+	// Build the orphan file tree
+	for (const { normalizedPath, archive } of orphanJobs) {
+		utils.logMessage(`[${++current}/${total}] building ${archive.source} archive for ${normalizedPath}...`);
+
+		// Create the files
+		const targetDir = utils.getArchiveRootDir(pathUtils.join(archive.source, normalizedPath), 'orphans', tempBuildPath);
+		await buildArchive(archive, targetDir, await preparedFiles.next());
+		if (archive.files.length == 0)
+			continue;
+
+		// Save archive info to a file
+		const archivePath = pathUtils.join(targetDir, 'archive.json');
+		Deno.writeTextFileSync(archivePath, JSON.stringify(archive, null, '\t'));
 	}
 
 	// Close the database and disable journaling since we won't be performing write operations ever again
@@ -198,6 +223,14 @@ let database, insertStatement;
 
 	// Build the screenshot file tree
 	if (config.buildFeatures.includes('screenshots')) {
+		// Generate thumbnails ahead of time, in build order
+		const getScreenshotPath = screenshot => pathUtils.join(Deno.cwd(), config.inputPath, 'screenshots', screenshot.source, utils.safeDecode(screenshot.path));
+		const thumbnails = createPrefetcher(
+			Object.values(screenshotIndex).flat(),
+			async screenshot => (await new Deno.Command('convert', { args: [getScreenshotPath(screenshot), '-geometry', 'x64', '-'], stdout: 'piped', stderr: 'piped' }).output()).stdout,
+			buildConcurrency,
+		);
+
 		for (const normalizedUrl in screenshotIndex) {
 			const screenshots = screenshotIndex[normalizedUrl];
 
@@ -215,8 +248,8 @@ let database, insertStatement;
 
 				// Create the files
 				utils.logMessage(`[${++current}/${total}] building ${screenshot.source} screenshot for ${normalizedUrl}...`);
-				const sourcePath = pathUtils.join(Deno.cwd(), config.inputPath, 'screenshots', screenshot.source, utils.safeDecode(screenshot.path));
-				const thumbnail = Deno.spawnAndWaitSync('convert', [sourcePath, '-geometry', 'x64', '-']).stdout;
+				const sourcePath = getScreenshotPath(screenshot);
+				const thumbnail = await thumbnails.next();
 				if (config.buildFeatures.includes('symlinks'))
 					Deno.symlinkSync(sourcePath, pathUtils.join(targetDir, 'screenshot'));
 				else
@@ -739,8 +772,92 @@ function buildStats() {
 }
 
 // Parse an entry's file data, then add to database and file tree
-async function buildArchive(archive, targetDir) {
+// Prepare an archive's file data, type and converted presentation version
+// This does not depend on the state of any other archive, so it is safe to run concurrently
+async function prepareFile(archive) {
 	const [file, type, changed] = await getFile(archive);
+	const presentation = file !== null ? await convertPresentation(file, type) : null;
+	return [file, type, changed, presentation];
+}
+
+// Convert certain file formats to ones that are more broadly supported by browsers
+// They will be used when presentation improvements are active
+async function convertPresentation(file, type) {
+	if (!config.buildFeatures.includes('presentation'))
+		return null;
+
+	const convertInputPath = getHelperPath('convin');
+	const convertOutputPath = getHelperPath('convout');
+	let convertCommand, doStdin = true, doStdout = true, type_p;
+	switch (type) {
+		case 'image/x-xbitmap': {
+			// XBM to GIF
+			convertCommand = ['convert', ['XBM:-', 'GIF:-']];
+			type_p = 'image/gif';
+			break;
+		}
+		case 'image/x-xpixmap': {
+			// XPM to GIF
+			convertCommand = ['convert', ['XPM:-', 'GIF:-']];
+			type_p = 'image/gif';
+			break;
+		}
+		case 'audio/basic':
+		case 'audio/mp2':
+		case 'audio/vnd.rn-realaudio':
+		case 'audio/x-aifc':
+		case 'audio/x-aiff': {
+			// AU/MP2/RA/AIFC/AIFF to WAV
+			convertCommand = ['ffmpeg', ['-y', '-i', 'pipe:', '-f', 'wav', convertOutputPath]];
+			doStdout = false;
+			type_p = 'audio/wav';
+			break;
+		}
+		case 'video/mpeg':
+		case 'video/quicktime':
+		case 'video/vnd.avi': {
+			// Work around FFmpeg failing to convert MOV files from stdin
+			if (type == 'video/quicktime') {
+				Deno.writeFileSync(convertInputPath, file);
+				doStdin = false;
+			}
+			// MPG/MOV/AVI to MP4
+			convertCommand = ['ffmpeg', [
+				'-y', '-i', doStdin ? 'pipe:' : convertInputPath,
+				'-crf', '1', '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-c:a', 'aac', '-f', 'mp4', convertOutputPath,
+			]];
+			doStdout = false;
+			type_p = 'video/mp4';
+			break;
+		}
+	}
+
+	if (convertCommand === undefined)
+		return null;
+
+	// Perform the conversion and utilize our helper files in case we cannot use stdin or stdout
+	let file_p = (doStdin
+		? await inputAndExecute(file, ...convertCommand)
+		: await new Deno.Command(convertCommand[0], { args: convertCommand[1], stdout: 'piped', stderr: 'piped' }).output()
+	).stdout;
+	if (!doStdout) {
+		if (utils.getPathInfo(convertOutputPath)?.isFile)
+			file_p = Deno.readFileSync(convertOutputPath);
+		else
+			file_p = new Uint8Array();
+	}
+
+	// Delete any conversion helper files now that we no longer need them
+	if (utils.getPathInfo(convertInputPath)?.isFile)
+		Deno.removeSync(convertInputPath);
+	if (utils.getPathInfo(convertOutputPath)?.isFile)
+		Deno.removeSync(convertOutputPath);
+
+	return [file_p, type_p];
+}
+
+async function buildArchive(archive, targetDir, preparedFile) {
+	const [file, type, changed, presentation] = preparedFile;
 	if (file === null) {
 		archive.indexEntry.skip = true;
 		delete archive.indexEntry;
@@ -831,73 +948,13 @@ async function buildArchive(archive, targetDir) {
 			buildInlinks(archive, outlinkList);
 	}
 	else {
-		// Convert certain file formats to ones that are more broadly supported by browsers
-		// They will be used when presentation improvements are active
-		if (config.buildFeatures.includes('presentation')) {
-			let convertCommand, doStdin = true, doStdout = true, type_p;
-			switch (archive.types[0]) {
-				case 'image/x-xbitmap': {
-					// XBM to GIF
-					convertCommand = ['convert', ['XBM:-', 'GIF:-']];
-					type_p = 'image/gif';
-					break;
-				}
-				case 'image/x-xpixmap': {
-					// XPM to GIF
-					convertCommand = ['convert', ['XPM:-', 'GIF:-']];
-					type_p = 'image/gif';
-					break;
-				}
-				case 'audio/basic':
-				case 'audio/mp2':
-				case 'audio/vnd.rn-realaudio':
-				case 'audio/x-aifc':
-				case 'audio/x-aiff': {
-					// AU/MP2/RA/AIFC/AIFF to WAV
-					convertCommand = ['ffmpeg', ['-y', '-i', 'pipe:', '-f', 'wav', convertOutputPath]];
-					doStdout = false;
-					type_p = 'audio/wav';
-					break;
-				}
-				case 'video/mpeg':
-				case 'video/quicktime':
-				case 'video/vnd.avi': {
-					// Work around FFmpeg failing to convert MOV files from stdin
-					if (archive.types[0] == 'video/quicktime') {
-						Deno.writeFileSync(convertInputPath, file);
-						doStdin = false;
-					}
-					// MPG/MOV/AVI to MP4
-					convertCommand = ['ffmpeg', [
-						'-y', '-i', doStdin ? 'pipe:' : convertInputPath,
-						'-crf', '1', '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-c:a', 'aac', '-f', 'mp4', convertOutputPath,
-					]];
-					doStdout = false;
-					type_p = 'video/mp4';
-					break;
-				}
-			}
-
-			if (convertCommand !== undefined) {
-				// Perform the conversion and utilize our helper files in case we cannot use stdin or stdout
-				let file_p = (doStdin ? await inputAndExecute(file, ...convertCommand) : Deno.spawnAndWaitSync(...convertCommand)).stdout;
-				if (!doStdout) {
-					if (utils.getPathInfo(convertOutputPath)?.isFile)
-						file_p = Deno.readFileSync(convertOutputPath);
-					else
-						file_p = new Uint8Array();
-				}
-				if (file_p.byteLength > 0) {
-					Deno.writeFileSync(targetPath + '_p', file_p);
-					archive.types.push(type_p);
-					archive.files.push('file_p');
-				}
-
-				// Delete any conversion helper files now that we no longer need them
-				if (utils.getPathInfo(convertInputPath)?.isFile)
-					Deno.removeSync(convertInputPath);
-				if (utils.getPathInfo(convertOutputPath)?.isFile)
-					Deno.removeSync(convertOutputPath);
+		// Save the converted version of the file, which was created by convertPresentation() during preparation
+		if (presentation !== null) {
+			const [file_p, type_p] = presentation;
+			if (file_p.byteLength > 0) {
+				Deno.writeFileSync(targetPath + '_p', file_p);
+				archive.types.push(type_p);
+				archive.files.push('file_p');
 			}
 		}
 
@@ -2492,6 +2549,7 @@ async function getFile(archive) {
 	if (type === null) {
 		const typeField = archive.source + '/' + archive.path;
 		if (typeIndex[typeField] === undefined) {
+			const mimeFilePath = getHelperPath('mimefile');
 			if (changed)
 				Deno.writeFileSync(mimeFilePath, file);
 
@@ -2502,7 +2560,7 @@ async function getFile(archive) {
 					new Deno.Command('file', { args: ['-b', '--mime-type', changed ? mimeFilePath : filePath], stdout: 'piped' }).output(),
 					new Deno.Command('mimetype', { args: ['-b', filePath], stdout: 'piped' }).output(),
 					urlExtMatch
-						? new Deno.Command('mimetype', { args: ['-b', urlExtMatch[1]], stdout: 'piped' }).output()
+						? getExtType(urlExtMatch[1])
 						: new ArrayBuffer(), // This will eventually resolve to null
 				];
 
@@ -2557,6 +2615,37 @@ async function getFile(archive) {
 	}
 
 	return [file, type, changed];
+}
+
+// Query the MIME type of a bare file extension
+// The result only depends on the extension, so cache it to avoid spawning the (slow) mimetype command for every file
+function getExtType(ext) {
+	if (!extTypeCache.has(ext))
+		extTypeCache.set(ext, new Deno.Command('mimetype', { args: ['-b', ext], stdout: 'piped' }).output());
+	return extTypeCache.get(ext);
+}
+
+// Run a function on each item of a list ahead of time, keeping up to a certain amount of results pending at once
+// Results are retrieved one at a time with next(), in the same order as the list
+function createPrefetcher(items, fn, limit) {
+	const pending = [];
+	let index = 0;
+	const fill = () => {
+		while (index < items.length && pending.length < limit) {
+			const promise = fn(items[index++]);
+			// Avoid unhandled rejection errors for results that have not been retrieved yet; they are still thrown by next()
+			promise.catch(() => {});
+			pending.push(promise);
+		}
+	};
+	return {
+		next() {
+			fill();
+			const promise = pending.shift();
+			fill();
+			return promise;
+		},
+	};
 }
 
 // Identify the encoding of a piece of text, convert it to UTF-8 and normalize newlines

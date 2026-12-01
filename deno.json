@@ -34,7 +34,8 @@
 				"convert",
 				"ffmpeg"
 			],
-			"ffi": true
+			"ffi": true,
+			"net": true
 		}
 	}
 }
