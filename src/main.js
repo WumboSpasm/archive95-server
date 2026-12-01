@@ -2158,7 +2158,7 @@ class UnarchivedError extends ArchiveError {
 		super(
 			404,
 			'Unarchived URL',
-			`The URL <b>${utils.sanitizeInject(utils.safeDecode(url))}</b> does not exist in the archive. This could change in the future.`,
+			`The URL <b>${utils.sanitizeInject(utils.safeDecode(url))}</b> does not exist in the archive. This might change in the future.`,
 			modernMode,
 			options,
 			'If you are in possession of a vintage copy, please <a href="/about#contributing">reach out</a>. Otherwise, here are some things you can do:',
